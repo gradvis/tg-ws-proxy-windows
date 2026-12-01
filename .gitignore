@@ -1,0 +1,5 @@
+/TGWSProxy.exe
+/tg-ws-proxy-windows.exe
+/dist/
+*.test
+*.out
