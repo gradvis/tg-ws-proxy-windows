@@ -56,6 +56,8 @@ const (
 	controlPort
 	controlSecret
 	controlCloudflare
+	controlH2Media
+	controlFakeTLS
 	controlAutostart
 	controlStart
 	controlStop
@@ -240,7 +242,7 @@ func (app *application) run() error {
 	screenWidth, _, _ := procGetSystemMetrics.Call(0)
 	screenHeight, _, _ := procGetSystemMetrics.Call(1)
 	x := (int(screenWidth) - 580) / 2
-	y := (int(screenHeight) - 650) / 2
+	y := (int(screenHeight) - 690) / 2
 	if x < 0 {
 		x = 0
 	}
@@ -249,7 +251,7 @@ func (app *application) run() error {
 	}
 	window, _, _ := procCreateWindowEx.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)),
 		wsOverlappedWindow&^wsThickFrame&^wsMaximizeBox, uintptr(x), uintptr(y),
-		580, 650, 0, 0, instance, 0)
+		580, 690, 0, 0, instance, 0)
 	app.window = syscall.Handle(window)
 	if app.window == 0 {
 		return fmt.Errorf("не удалось создать окно")
@@ -290,17 +292,21 @@ func (app *application) buildControls() {
 	app.controls[controlCloudflare] = app.addButton("Использовать Cloudflare", controlCloudflare, 20, 164, 250, 26, bsAutoCheckbox)
 	app.controls[controlAutostart] = app.addButton("Служба Windows: автозапуск", controlAutostart, 290, 164, 240, 26, bsAutoCheckbox)
 	app.setChecked(controlCloudflare, app.cfg.Cloudflare)
+	app.controls[controlH2Media] = app.addButton("HTTP/2 для медиа", controlH2Media, 20, 196, 250, 26, bsAutoCheckbox)
+	app.setChecked(controlH2Media, app.cfg.H2Media)
+	app.addLabel("Fake TLS", 290, 201, 80, 22, false)
+	app.controls[controlFakeTLS] = app.addEdit(controlFakeTLS, app.cfg.FakeTLSDomain, 380, 196, 150, 25, 0)
 	app.setChecked(controlAutostart, true)
 	procEnableWindow.Call(uintptr(app.controls[controlAutostart]), 0)
-	app.controls[controlStart] = app.addButton("Подключить", controlStart, 20, 207, 120, 36, bsPushButton)
-	app.controls[controlStop] = app.addButton("Остановить", controlStop, 150, 207, 120, 36, bsPushButton)
-	app.controls[controlTelegram] = app.addButton("Telegram", controlTelegram, 280, 207, 120, 36, bsPushButton)
-	app.controls[controlCopy] = app.addButton("Копировать", controlCopy, 410, 207, 120, 36, bsPushButton)
-	app.addLabel("Ссылка для подключения", 20, 263, 510, 22, false)
-	app.controls[controlLink] = app.addEdit(controlLink, "", 20, 290, 510, 50, esMultiline|esReadOnly)
-	app.controls[controlStats] = app.addControl("STATIC", "Соединений: 0", 20, 354, 510, 44, 0)
-	app.addLabel("Журнал", 20, 410, 510, 20, false)
-	app.controls[controlLog] = app.addEdit(controlLog, "", 20, 435, 510, 140, esMultiline|esReadOnly|wsVScroll)
+	app.controls[controlStart] = app.addButton("Подключить", controlStart, 20, 247, 120, 36, bsPushButton)
+	app.controls[controlStop] = app.addButton("Остановить", controlStop, 150, 247, 120, 36, bsPushButton)
+	app.controls[controlTelegram] = app.addButton("Telegram", controlTelegram, 280, 247, 120, 36, bsPushButton)
+	app.controls[controlCopy] = app.addButton("Копировать", controlCopy, 410, 247, 120, 36, bsPushButton)
+	app.addLabel("Ссылка для подключения", 20, 303, 510, 22, false)
+	app.controls[controlLink] = app.addEdit(controlLink, "", 20, 330, 510, 50, esMultiline|esReadOnly)
+	app.controls[controlStats] = app.addControl("STATIC", "Соединений: 0", 20, 394, 510, 44, 0)
+	app.addLabel("Журнал", 20, 450, 510, 20, false)
+	app.controls[controlLog] = app.addEdit(controlLog, "", 20, 475, 510, 140, esMultiline|esReadOnly|wsVScroll)
 	app.updateLink()
 	app.updateControls()
 }
@@ -360,7 +366,7 @@ func windowProc(window syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 		case wmCommand:
 			id := int(wParam & 0xffff)
 			code := uint32(wParam >> 16)
-			if code == enChange && (id == controlHost || id == controlPort || id == controlSecret) {
+			if code == enChange && (id == controlHost || id == controlPort || id == controlSecret || id == controlFakeTLS) {
 				app.updateLink()
 			}
 			switch id {
@@ -448,6 +454,7 @@ func (app *application) configFromControls() (proxy.Config, error) {
 	cfg := proxy.Config{
 		Host: strings.TrimSpace(app.text(controlHost)), Port: port,
 		Secret: strings.TrimSpace(app.text(controlSecret)), Cloudflare: app.checked(controlCloudflare),
+		H2Media: app.checked(controlH2Media), FakeTLSDomain: strings.TrimSpace(app.text(controlFakeTLS)),
 	}
 	if err := cfg.Validate(); err != nil {
 		return proxy.Config{}, fmt.Errorf("неверные настройки: %w", err)
@@ -456,7 +463,7 @@ func (app *application) configFromControls() (proxy.Config, error) {
 }
 
 func (app *application) updateControls() {
-	for _, id := range []int{controlHost, controlPort, controlSecret, controlCloudflare, controlStart, controlRegenerate} {
+	for _, id := range []int{controlHost, controlPort, controlSecret, controlCloudflare, controlH2Media, controlFakeTLS, controlStart, controlRegenerate} {
 		procEnableWindow.Call(uintptr(app.controls[id]), booluintptr(!app.running))
 	}
 	procEnableWindow.Call(uintptr(app.controls[controlStop]), booluintptr(app.running))

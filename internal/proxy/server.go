@@ -1,12 +1,14 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,6 +56,7 @@ type Server struct {
 	cfg     Config
 	log     LogFunc
 	domains *domainPool
+	h2      *h2Pool
 	stats   counters
 
 	mu       sync.Mutex
@@ -65,6 +68,8 @@ type Server struct {
 
 type session struct {
 	client net.Conn
+	reader io.Reader
+	writer io.Writer
 	mu     sync.Mutex
 	up     *upstream
 }
@@ -89,6 +94,7 @@ type upstream struct {
 	kind string
 	ws   *webSocket
 	tcp  net.Conn
+	h2   *h2Channel
 }
 
 func (u *upstream) Send(data []byte) error {
@@ -110,6 +116,10 @@ func (u *upstream) Receive(buffer []byte) ([]byte, error) {
 }
 
 func (u *upstream) Abort() error {
+	if u.h2 != nil {
+		u.h2.Close()
+		return nil
+	}
 	if u.ws != nil {
 		return u.ws.Abort()
 	}
@@ -123,7 +133,7 @@ func NewServer(cfg Config, log LogFunc) *Server {
 	if log == nil {
 		log = func(string) {}
 	}
-	return &Server{cfg: cfg, log: log, domains: newDomainPool(), sessions: make(map[*session]struct{})}
+	return &Server{cfg: cfg, log: log, domains: newDomainPool(), h2: newH2Pool(), sessions: make(map[*session]struct{})}
 }
 
 func (s *Server) Stats() Stats {
@@ -193,6 +203,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	s.closeSessions()
 	s.wg.Wait()
+	s.h2.Close()
 	listener.Close()
 	s.mu.Lock()
 	s.listener = nil
@@ -228,6 +239,38 @@ func (s *Server) closeSessions() {
 	}
 }
 
+func (s *Server) maskFakeTLS(ctx context.Context, client net.Conn, input io.Reader, mask *fakeTLSMaskingError) {
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	remote, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort(mask.domain, "443"))
+	cancel()
+	if err != nil {
+		return
+	}
+	defer remote.Close()
+	if tcp, ok := remote.(*net.TCPConn); ok {
+		tcp.SetNoDelay(true)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	remote.SetDeadline(deadline)
+	client.SetDeadline(deadline)
+	if err := writeAll(remote, mask.initialData); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(remote, input)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, remote)
+		done <- struct{}{}
+	}()
+	<-done
+	client.Close()
+	remote.Close()
+	<-done
+}
+
 func (s *Server) handleClient(ctx context.Context, sess *session) {
 	client := sess.client
 	defer func() {
@@ -240,8 +283,35 @@ func (s *Server) handleClient(ctx context.Context, sess *session) {
 	s.stats.total.Add(1)
 	s.stats.active.Add(1)
 	client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	sess.reader = client
+	sess.writer = client
+	if domain := strings.TrimSpace(s.cfg.FakeTLSDomain); domain != "" {
+		buffered := bufio.NewReader(client)
+		first, err := buffered.ReadByte()
+		if err != nil {
+			return
+		}
+		if first == 0x16 {
+			secret, _ := s.cfg.SecretBytes()
+			reader, writer, err := defaultFakeTLS.accept(buffered, client, secret, domain, []byte{first})
+			if err != nil {
+				var mask *fakeTLSMaskingError
+				if errors.As(err, &mask) {
+					s.maskFakeTLS(ctx, client, buffered, mask)
+				}
+				return
+			}
+			sess.reader = reader
+			sess.writer = writer
+		} else {
+			if err := buffered.UnreadByte(); err != nil {
+				return
+			}
+			sess.reader = buffered
+		}
+	}
 	init := make([]byte, handshakeLen)
-	if _, err := io.ReadFull(client, init); err != nil {
+	if _, err := io.ReadFull(sess.reader, init); err != nil {
 		return
 	}
 	secret, _ := s.cfg.SecretBytes()
@@ -259,20 +329,26 @@ func (s *Server) handleClient(ctx context.Context, sess *session) {
 		return
 	}
 	sess.setUpstream(up)
-	if err := sendRelayInit(up, h.relayInit); err != nil {
-		s.log(fmt.Sprintf("DC%d: не удалось инициализировать канал (%v)", dc, err))
-		return
+	if up.h2 == nil {
+		if err := sendRelayInit(up, h.relayInit); err != nil {
+			s.log(fmt.Sprintf("DC%d: не удалось инициализировать канал (%v)", dc, err))
+			return
+		}
 	}
 	switch up.kind {
 	case "WebSocket":
 		s.stats.webSocket.Add(1)
-	case "Cloudflare":
+	case "Cloudflare", "HTTP/2":
 		s.stats.cloudflare.Add(1)
 	case "TCP":
 		s.stats.tcp.Add(1)
 	}
 	s.log(fmt.Sprintf("DC%d: %s", dc, up.kind))
-	s.bridge(ctx, sess, h, up)
+	if up.h2 != nil {
+		s.bridgeH2(ctx, sess, h, up.h2)
+	} else {
+		s.bridge(ctx, sess, h, up)
+	}
 }
 
 func (s *Server) connectUpstream(ctx context.Context, dc int, media, test bool) (*upstream, error) {
@@ -288,7 +364,7 @@ func (s *Server) connectUpstream(ctx context.Context, dc int, media, test bool) 
 	}
 	if s.cfg.Cloudflare && !test && dcIPs[dc] != "" {
 		dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		up, err := s.connectCloudflare(dialCtx, dc)
+		up, err := s.connectCloudflare(dialCtx, dc, media)
 		cancel()
 		if err == nil {
 			return up, nil
@@ -349,9 +425,20 @@ func dialDCWebSocket(ctx context.Context, dc int, media, test bool, target strin
 	return nil, lastErr
 }
 
-func (s *Server) connectCloudflare(ctx context.Context, dc int) (*upstream, error) {
+func (s *Server) connectCloudflare(ctx context.Context, dc int, media bool) (*upstream, error) {
+	domains := s.domains.forDC(dc)
+	if media && s.cfg.H2Media {
+		h2Ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		channel, base, err := s.h2.open(h2Ctx, dc, domains)
+		cancel()
+		if err == nil {
+			s.domains.markActive(dc, base)
+			return &upstream{kind: "HTTP/2", h2: channel}, nil
+		}
+		s.log(fmt.Sprintf("DC%d: HTTP/2 недоступен (%v)", dc, err))
+	}
 	var lastErr error
-	for _, base := range s.domains.forDC(dc) {
+	for _, base := range domains {
 		domain := "kws" + strconv.Itoa(dc) + "." + base
 		for _, secure := range []bool{true, false} {
 			attemptCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -400,6 +487,58 @@ func sendRelayInit(up *upstream, init []byte) error {
 	return err
 }
 
+func (s *Server) bridgeH2(ctx context.Context, sess *session, h *handshake, channel *h2Channel) {
+	stop := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		for {
+			body, err := readNativePacket(sess.reader, h.clientDecrypt, h.protoTag)
+			if err != nil {
+				results <- err
+				return
+			}
+			if err := channel.Send(body); err != nil {
+				results <- err
+				return
+			}
+			s.stats.bytesUp.Add(int64(len(body)))
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case result := <-channel.responses:
+				if result.err != nil {
+					results <- result.err
+					return
+				}
+				packet, err := encodeNativeReply(result.body, h.protoTag)
+				if err == nil {
+					h.clientEncrypt.XORKeyStream(packet, packet)
+					err = writeAll(sess.writer, packet)
+				}
+				channel.releaseReply(result.body)
+				if err != nil {
+					results <- err
+					return
+				}
+				s.stats.bytesDown.Add(int64(len(result.body)))
+			case <-stop:
+				results <- nil
+				return
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
+		}
+	}()
+	<-results
+	close(stop)
+	channel.Close()
+	sess.close()
+	<-results
+}
+
 func (s *Server) bridge(ctx context.Context, sess *session, h *handshake, up *upstream) {
 	stop := make(chan struct{})
 	if up.ws != nil {
@@ -422,15 +561,15 @@ func (s *Server) bridge(ctx context.Context, sess *session, h *handshake, up *up
 		}()
 	}
 	results := make(chan error, 2)
-	go func() { results <- s.clientToUpstream(sess.client, up, h) }()
-	go func() { results <- s.upstreamToClient(sess.client, up, h) }()
+	go func() { results <- s.clientToUpstream(sess.reader, up, h) }()
+	go func() { results <- s.upstreamToClient(sess.writer, up, h) }()
 	<-results
 	sess.close()
 	<-results
 	close(stop)
 }
 
-func (s *Server) clientToUpstream(client net.Conn, up *upstream, h *handshake) error {
+func (s *Server) clientToUpstream(client io.Reader, up *upstream, h *handshake) error {
 	buffer := make([]byte, 64*1024)
 	var splitter *msgSplitter
 	if up.ws != nil {
@@ -471,7 +610,7 @@ func (s *Server) clientToUpstream(client net.Conn, up *upstream, h *handshake) e
 	}
 }
 
-func (s *Server) upstreamToClient(client net.Conn, up *upstream, h *handshake) error {
+func (s *Server) upstreamToClient(client io.Writer, up *upstream, h *handshake) error {
 	buffer := make([]byte, 64*1024)
 	for {
 		data, err := up.Receive(buffer)

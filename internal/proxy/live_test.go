@@ -22,12 +22,15 @@ func TestLiveTelegram(t *testing.T) {
 	originalDial := dialWS
 	defer func() { dialWS = originalDial }()
 	switch route {
-	case "cloudflare":
+	case "cloudflare", "h2":
 		dialWS = func(ctx context.Context, host, domain, path string, secure bool) (*webSocket, error) {
 			if strings.HasSuffix(domain, ".web.telegram.org") {
 				return nil, fmt.Errorf("direct WebSocket disabled by test")
 			}
 			return originalDial(ctx, host, domain, path, secure)
+		}
+		if route == "h2" {
+			cfg.H2Media = true
 		}
 	case "tcp":
 		cfg.Cloudflare = false
@@ -59,6 +62,9 @@ func TestLiveTelegram(t *testing.T) {
 	}
 	secret, _ := cfg.SecretBytes()
 	clientCrypto := makeTestClient(t, secret, tagIntermediate, 2)
+	if route == "h2" {
+		clientCrypto = makeTestClient(t, secret, tagIntermediate, -2)
+	}
 	client, err := net.DialTimeout("tcp", address, 3*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +104,7 @@ func TestLiveTelegram(t *testing.T) {
 	stats := server.Stats()
 	t.Logf("Telegram response: %d bytes, constructor %#08x, routes: %+v", length, constructor, stats)
 	switch route {
-	case "cloudflare":
+	case "cloudflare", "h2":
 		if stats.Cloudflare != 1 {
 			t.Fatalf("Cloudflare route was not used: %+v", stats)
 		}

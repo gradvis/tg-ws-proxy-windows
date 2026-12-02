@@ -15,10 +15,12 @@ import (
 )
 
 type Config struct {
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	Secret     string `json:"secret"`
-	Cloudflare bool   `json:"cloudflare"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Secret        string `json:"secret"`
+	Cloudflare    bool   `json:"cloudflare"`
+	H2Media       bool   `json:"h2_media"`
+	FakeTLSDomain string `json:"fake_tls_domain"`
 }
 
 func DefaultConfig() (Config, error) {
@@ -26,7 +28,7 @@ func DefaultConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	return Config{Host: "127.0.0.1", Port: 1443, Secret: secret, Cloudflare: true}, nil
+	return Config{Host: "127.0.0.1", Port: 1443, Secret: secret, Cloudflare: true, H2Media: true}, nil
 }
 
 func GenerateSecret() (string, error) {
@@ -48,7 +50,31 @@ func (c Config) Validate() error {
 	if err != nil || len(secret) != 16 {
 		return fmt.Errorf("secret must contain exactly 32 hexadecimal characters")
 	}
+	if !validFakeTLSDomain(strings.TrimSpace(c.FakeTLSDomain)) {
+		return fmt.Errorf("Fake TLS domain must be a hostname without scheme, port or path")
+	}
 	return nil
+}
+
+func validFakeTLSDomain(domain string) bool {
+	if domain == "" {
+		return true
+	}
+	if len(domain) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') &&
+				(char < '0' || char > '9') && char != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c Config) Address() string {
@@ -73,7 +99,11 @@ func (c Config) ProxyLink() string {
 	query := url.Values{}
 	query.Set("server", host)
 	query.Set("port", strconv.Itoa(c.Port))
-	query.Set("secret", "dd"+strings.ToLower(c.Secret))
+	secret := "dd" + strings.ToLower(c.Secret)
+	if domain := strings.TrimSpace(c.FakeTLSDomain); domain != "" {
+		secret = "ee" + strings.ToLower(c.Secret) + hex.EncodeToString([]byte(domain))
+	}
+	query.Set("secret", secret)
 	return "https://t.me/proxy?" + query.Encode()
 }
 

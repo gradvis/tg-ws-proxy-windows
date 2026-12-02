@@ -136,4 +136,15 @@ func TestConfigPersistenceAndLink(t *testing.T) {
 	if got := cfg.ProxyLink(); got != want {
 		t.Fatalf("link %q, want %q", got, want)
 	}
+	cfg.FakeTLSDomain = "example.org"
+	want = "https://t.me/proxy?port=1443&secret=ee00112233445566778899aabbccddeeff6578616d706c652e6f7267&server=127.0.0.1"
+	if got := cfg.ProxyLink(); got != want {
+		t.Fatalf("Fake TLS link %q, want %q", got, want)
+	}
+	for _, domain := range []string{"https://example.org", "example.org:443", "example.org/path", "example_org"} {
+		cfg.FakeTLSDomain = domain
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("invalid Fake TLS domain %q was accepted", domain)
+		}
+	}
 }
