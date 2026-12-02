@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -90,6 +91,15 @@ func lanAddress() string {
 }
 
 func ConfigPath() (string, error) {
+	if runtime.GOOS == "windows" {
+		if dir := os.Getenv("ProgramData"); dir != "" {
+			return filepath.Join(dir, "TGWSProxy", "config.json"), nil
+		}
+	}
+	return legacyConfigPath()
+}
+
+func legacyConfigPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
@@ -107,6 +117,12 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) && runtime.GOOS == "windows" {
+		legacyPath, legacyErr := legacyConfigPath()
+		if legacyErr == nil {
+			data, err = os.ReadFile(legacyPath)
+		}
+	}
 	if os.IsNotExist(err) {
 		return cfg, nil
 	}

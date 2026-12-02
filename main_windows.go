@@ -3,8 +3,8 @@
 package main
 
 import (
-	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -37,7 +37,6 @@ const (
 	wmSetFont       = 0x0030
 	wmCommand       = 0x0111
 	wmTimer         = 0x0113
-	wmAppServerDone = 0x8001
 	wmGetText       = 0x000d
 	wmGetTextLength = 0x000e
 	bmGetCheck      = 0x00f0
@@ -154,14 +153,40 @@ type application struct {
 	logs     chan string
 	logLines []string
 
-	server  *proxy.Server
-	cancel  context.CancelFunc
-	running bool
+	running    bool
+	serviceErr error
+	logOffset  int64
 }
 
 var currentApp *application
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--service":
+			if err := runService(); err != nil {
+				appendServiceLog("Ошибка службы: " + err.Error())
+				os.Exit(1)
+			}
+			return
+		case "--install-service":
+			if err := installService(); err != nil {
+				appendServiceLog("Ошибка установки: " + err.Error())
+				os.Exit(1)
+			}
+			return
+		case "--uninstall-service":
+			if err := uninstallService(); err != nil {
+				showMessage(0, err.Error(), "TG WS Proxy", mbOK|mbError)
+				os.Exit(1)
+			}
+			return
+		}
+	}
+	if err := ensureService(); err != nil {
+		showMessage(0, "Не удалось установить и запустить службу Windows:\n\n"+err.Error(), "TG WS Proxy", mbOK|mbError)
+		return
+	}
 	runtime.LockOSThread()
 	name, _ := syscall.UTF16PtrFromString(`Local\TGWSProxyWindowsSingleInstance`)
 	mutex, _, callErr := procCreateMutex.Call(0, 1, uintptr(unsafe.Pointer(name)))
@@ -235,7 +260,7 @@ func (app *application) run() error {
 	}
 	defer app.removeTray()
 	procSetTimer.Call(uintptr(app.window), 1, 1000, 0)
-	app.start()
+	app.refreshServiceState()
 	var msg message
 	for {
 		result, _, _ := procGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
@@ -244,12 +269,6 @@ func (app *application) run() error {
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
-	}
-	if app.cancel != nil {
-		app.cancel()
-	}
-	if app.server != nil {
-		app.server.Close()
 	}
 	procKillTimer.Call(uintptr(app.window), 1)
 	if app.font != 0 {
@@ -269,9 +288,10 @@ func (app *application) buildControls() {
 	app.controls[controlSecret] = app.addEdit(controlSecret, app.cfg.Secret, 100, 124, 320, 25, 0)
 	app.controls[controlRegenerate] = app.addButton("Новый", controlRegenerate, 435, 120, 95, 30, bsPushButton)
 	app.controls[controlCloudflare] = app.addButton("Использовать Cloudflare", controlCloudflare, 20, 164, 250, 26, bsAutoCheckbox)
-	app.controls[controlAutostart] = app.addButton("Запускать с Windows", controlAutostart, 290, 164, 240, 26, bsAutoCheckbox)
+	app.controls[controlAutostart] = app.addButton("Служба Windows: автозапуск", controlAutostart, 290, 164, 240, 26, bsAutoCheckbox)
 	app.setChecked(controlCloudflare, app.cfg.Cloudflare)
-	app.setChecked(controlAutostart, autostartEnabled())
+	app.setChecked(controlAutostart, true)
+	procEnableWindow.Call(uintptr(app.controls[controlAutostart]), 0)
 	app.controls[controlStart] = app.addButton("Подключить", controlStart, 20, 207, 120, 36, bsPushButton)
 	app.controls[controlStop] = app.addButton("Остановить", controlStop, 150, 207, 120, 36, bsPushButton)
 	app.controls[controlTelegram] = app.addButton("Telegram", controlTelegram, 280, 207, 120, 36, bsPushButton)
@@ -354,10 +374,6 @@ func windowProc(window syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 				app.copyLink()
 			case controlRegenerate:
 				app.regenerateSecret()
-			case controlAutostart:
-				if err := setAutostart(app.checked(controlAutostart)); err != nil {
-					app.log("Автозагрузка: " + err.Error())
-				}
 			case trayOpen:
 				app.showWindow()
 			case trayExit:
@@ -366,9 +382,6 @@ func windowProc(window syscall.Handle, msg uint32, wParam, lParam uintptr) uintp
 			return 0
 		case wmTimer:
 			app.poll()
-			return 0
-		case wmAppServerDone:
-			app.serverFinished()
 			return 0
 		case wmAppTray:
 			app.trayEvent(lParam)
@@ -404,43 +417,26 @@ func (app *application) start() {
 		showMessage(app.window, err.Error(), "Не удалось сохранить настройки", mbOK|mbError)
 		return
 	}
-	if err := setAutostart(app.checked(controlAutostart)); err != nil {
-		app.log("Автозагрузка: " + err.Error())
+	if err := startService(); err != nil {
+		showMessage(app.window, err.Error(), "Не удалось запустить службу", mbOK|mbError)
+		return
 	}
 	app.cfg = cfg
-	ctx, cancel := context.WithCancel(context.Background())
-	app.cancel = cancel
-	app.server = proxy.NewServer(cfg, func(message string) {
-		select {
-		case app.logs <- message:
-		default:
-		}
-	})
-	app.running = true
 	app.updateLink()
-	app.updateControls()
-	server := app.server
-	go func() {
-		if err := server.Run(ctx); err != nil && ctx.Err() == nil {
-			app.logs <- "Ошибка: " + err.Error()
-		}
-		procPostMessage.Call(uintptr(app.window), wmAppServerDone, 0, 0)
-	}()
+	app.refreshServiceState()
 }
 
 func (app *application) stop() {
-	if app.cancel != nil {
-		app.cancel()
+	if err := stopService(); err != nil {
+		showMessage(app.window, err.Error(), "Не удалось остановить службу", mbOK|mbError)
 	}
-	if app.server != nil {
-		app.server.Close()
-	}
+	app.refreshServiceState()
 }
 
-func (app *application) serverFinished() {
-	app.running = false
-	app.cancel = nil
-	app.server = nil
+func (app *application) refreshServiceState() {
+	status, err := serviceState()
+	app.serviceErr = err
+	app.running = err == nil && status.currentState == serviceRunning
 	app.updateControls()
 }
 
@@ -464,9 +460,12 @@ func (app *application) updateControls() {
 		procEnableWindow.Call(uintptr(app.controls[id]), booluintptr(!app.running))
 	}
 	procEnableWindow.Call(uintptr(app.controls[controlStop]), booluintptr(app.running))
-	status := "Состояние: остановлен"
+	status := "Служба остановлена · автозапуск включён"
 	if app.running {
-		status = "Состояние: работает"
+		status = "Служба работает · автозапуск включён"
+	}
+	if app.serviceErr != nil {
+		status = "Служба: состояние недоступно"
 	}
 	app.setText(controlStatus, status)
 }
@@ -534,27 +533,45 @@ func (app *application) copyLink() {
 }
 
 func (app *application) poll() {
+	updated := false
+
+drainLogs:
 	for {
 		select {
 		case message := <-app.logs:
 			app.logLines = append(app.logLines, time.Now().Format("15:04:05")+"  "+message)
-			if len(app.logLines) > 100 {
-				app.logLines = app.logLines[len(app.logLines)-100:]
-			}
-			app.setText(controlLog, strings.Join(app.logLines, "\r\n"))
+			updated = true
 		default:
-			app.updateStats()
-			return
+			break drainLogs
 		}
 	}
+
+	lines, offset, err := readNewServiceLog(app.logOffset)
+	if err == nil {
+		app.logOffset = offset
+		app.logLines = append(app.logLines, lines...)
+		updated = updated || len(lines) > 0
+	}
+	if updated {
+		if len(app.logLines) > 100 {
+			app.logLines = app.logLines[len(app.logLines)-100:]
+		}
+		app.setText(controlLog, strings.Join(app.logLines, "\r\n"))
+	}
+	app.refreshServiceState()
+	app.updateStats()
 }
 
 func (app *application) updateStats() {
-	if app.server == nil {
-		app.setText(controlStats, "Соединений: 0")
+	if !app.running {
+		app.setText(controlStats, "Служба остановлена · автозапуск при загрузке включён")
 		return
 	}
-	stats := app.server.Stats()
+	stats, err := readServiceStats()
+	if err != nil {
+		app.setText(controlStats, "Служба работает · статистика пока недоступна")
+		return
+	}
 	app.setText(controlStats, fmt.Sprintf("Соединения: %d (активно %d, отклонено %d)\r\nWebSocket %d · Cloudflare %d · TCP %d · ↑ %s · ↓ %s",
 		stats.Total, stats.Active, stats.Rejected, stats.WebSocket, stats.Cloudflare, stats.TCP, humanBytes(stats.BytesUp), humanBytes(stats.BytesDown)))
 }

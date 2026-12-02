@@ -114,7 +114,7 @@ func (app *application) showTrayMenu() {
 	app.appendMenuItem(menu, controlTelegram, "Открыть в Telegram", mfString)
 	app.appendMenuItem(menu, controlCopy, "Копировать ссылку", mfString)
 	procAppendMenu.Call(menu, mfSeparator, 0, 0)
-	app.appendMenuItem(menu, trayExit, "Выход", mfString)
+	app.appendMenuItem(menu, trayExit, "Выйти из интерфейса", mfString)
 	var cursor point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
 	procSetForegroundWindow.Call(uintptr(app.window))
@@ -130,7 +130,6 @@ func (app *application) appendMenuItem(menu uintptr, id int, text string, flags 
 }
 
 func (app *application) exit() {
-	app.stop()
 	app.removeTray()
 	procDestroyWindow.Call(uintptr(app.window))
 }

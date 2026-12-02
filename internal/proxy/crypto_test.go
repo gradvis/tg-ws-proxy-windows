@@ -117,6 +117,7 @@ func TestHandshakeRejectsWrongSecretAndTag(t *testing.T) {
 
 func TestConfigPersistenceAndLink(t *testing.T) {
 	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("ProgramData", t.TempDir())
 	cfg := Config{Host: "127.0.0.1", Port: 1443, Secret: "00112233445566778899aabbccddeeff", Cloudflare: true}
 	if err := SaveConfig(cfg); err != nil {
 		t.Fatal(err)
